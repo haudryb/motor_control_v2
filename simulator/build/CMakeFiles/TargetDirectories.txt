@@ -1,0 +1,3 @@
+/home/yanbra/workspace/motor_control_v2/simulator/build/CMakeFiles/pmsm_sim_shared.dir
+/home/yanbra/workspace/motor_control_v2/simulator/build/CMakeFiles/edit_cache.dir
+/home/yanbra/workspace/motor_control_v2/simulator/build/CMakeFiles/rebuild_cache.dir

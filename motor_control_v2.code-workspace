@@ -1,0 +1,13 @@
+{
+    "folders": [
+        {
+            "name": "motor_control_v2",
+            "path": "."
+        },
+        {
+            "name": "firmware (ESP-IDF)",
+            "path": "firmware"
+        }
+    ],
+    "settings": {}
+}

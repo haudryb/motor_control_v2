@@ -1,0 +1,102 @@
+# =============================================================================
+# Configuration centralisée du projet motor_control
+# =============================================================================
+# Ce fichier est la SOURCE UNIQUE DE VÉRITÉ pour tous les paramètres du système.
+# Plus aucun magic number dans le code : tout est ici.
+#
+# Les sections sont :
+#   - network     : configuration réseau (ports, IPs pour QEMU/simulateur)
+#   - motor       : paramètres physiques du moteur PMSM
+#   - control     : paramètres de la boucle de contrôle FOC (gains PI, périodes)
+#   - simulation  : paramètres du simulateur (pas de temps, FPS d'affichage)
+#   - hal         : backend matériel (udp pour QEMU, real pour hardware réel)
+#   - qemu        : configuration du lancement QEMU
+# =============================================================================
+
+network:
+  # Adresse IP de l'hôte vue depuis QEMU (10.0.2.2 est le loopback hôte de QEMU)
+  qemu_host_ip: "10.0.2.2"
+  # Port UDP sur lequel le firmware ESP32 écoute (réception des sensors)
+  esp_port: 5000
+  # Port UDP sur lequel le simulateur Python écoute (réception des tensions)
+  sim_port: 5001
+  # Timeout en millisecondes pour la réception UDP côté firmware
+  # Si aucune trame reçue dans ce délai, les tensions sont mises à zéro (sécurité)
+  recv_timeout_ms: 8
+
+motor:
+  # Type de moteur (pour documentation, ne change rien au calcul)
+  type: "LG_DirectDrive"
+  # Résistance statorique en Ohms
+  R: 7.0
+  # Inductance statorique en Henry (moteur direct drive : forte inductance)
+  L: 0.050
+  # Flux des aimants permanents en Weber
+  Phi_m: 0.15
+  # Nombre de paires de pôles (12 pour un moteur direct drive type LG)
+  pole_pairs: 12
+  # Inertie du rotor en kg.m^2
+  J: 0.01
+  # Coefficient de frottements visqueux en N.m.s/rad
+  B: 0.01
+
+control:
+  # Période de la boucle FOC en millisecondes (100 Hz = 10 ms)
+  foc_period_ms: 10
+  # Période du superviseur système en millisecondes (1 Hz = 1000 ms)
+  supervisor_period_ms: 1000
+  # Régulateur PI pour l'axe D (flux)
+  pi_d:
+    Kp: 15.0      # Gain proportionnel en V/A
+    Ki: 1500.0    # Gain intégral en V/(A.s)
+    Vmax: 24.0    # Tension maximale (limite de saturation et anti-windup)
+  # Régulateur PI pour l'axe Q (couple)
+  pi_q:
+    Kp: 15.0
+    Ki: 1500.0
+    Vmax: 24.0
+  # Consigne de courant Q en Ampères (couple demandé)
+  # Iq > 0 => couple moteur, Iq < 0 => couple résistant (frein)
+  Iq_reference: 1.0
+  # Consigne de courant D en Ampères (généralement 0 pour un PMSM de surface)
+  Id_reference: 0.0
+
+simulation:
+  # Pas de temps d'intégration physique en secondes
+  # Plus petit = plus précis mais plus gourmand en CPU
+  # 0.0001 s (100 µs) est un bon compromis pour un moteur à forte inductance
+  physics_dt: 0.0001
+  # Nombre de sub-steps physiques par itération de la boucle physique.
+  # La trame capteurs est envoyée à l'ESP32 à chaque itération, soit tous les
+  # physics_dt × substeps_per_frame secondes. Cette période doit rester
+  # INFÉRIEURE au timeout de réception du firmware (network.recv_timeout_ms)
+  # et à sa période FOC (control.foc_period_ms), sinon le fail-safe du
+  # firmware coupe les tensions en continu.
+  # 50 × 100 µs = 5 ms < 8 ms (timeout) < 10 ms (période FOC).
+  substeps_per_frame: 50
+  # Fréquence d'affichage maximale en images par seconde
+  # L'œil humain ne distingue pas au-delà de ~24 img/s
+  # Mettre plus haut gaspille du CPU sans bénéfice visuel
+  display_fps: 24
+  # Couple de charge appliqué au moteur en N.m (0 = à vide)
+  load_torque: 0.0
+
+hal:
+  # Backend matériel utilisé par le firmware :
+  #   "udp"  : communication UDP avec le simulateur (QEMU ou PC)
+  #   "real" : accès direct au hardware (GPIO/ADC/PWM) — non implémenté pour l'instant
+  backend: "udp"
+
+qemu:
+  # Section informative : le lancement réel de QEMU est délégué à
+  # tools/run_qemu.sh, qui utilise "idf.py qemu" (image flash fusionnée,
+  # eFuse, réseau OpenEth avec redirection UDP 127.0.0.1:5000 -> ESP32:5000
+  # pour les capteurs ; les tensions repartent vers 10.0.2.2:5001 sans
+  # redirection, 10.0.2.2 étant la passerelle hôte de QEMU).
+  executable: "qemu-system-xtensa"
+  machine: "esp32"
+  firmware_path: "firmware/build/esp32-pmsm-foc.bin"
+  extra_args:
+    - "-nographic"
+    - "-nic"
+    - "user,model=open_eth,hostfwd=udp:127.0.0.1:5000-:5000"

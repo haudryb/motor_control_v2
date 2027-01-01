@@ -1,0 +1,2 @@
+source /home/yanbra/workspace/motor_control_v2/firmware/build/bootloader/gdbinit/symbols
+source /home/yanbra/workspace/motor_control_v2/firmware/build/bootloader/gdbinit/connect
