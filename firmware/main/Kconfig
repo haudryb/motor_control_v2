@@ -1,0 +1,19 @@
+# =============================================================================
+# Kconfig — Options de configuration du composant main (firmware)
+# =============================================================================
+
+menu "Motor Control"
+
+    config MC_TEST_HOOKS
+        bool "Active les hooks de test du firmware"
+        default n
+        help
+            Active les commandes de test dans le firmware, notamment
+            CMD_TEST_HANG qui simule un gel de la boucle FOC (scénario
+            TEST-S-111, REQ-SAFE-009).
+
+            À activer UNIQUEMENT pour les builds de test sous QEMU/
+            simulateur (sdkconfig.defaults du projet l'active). Ne jamais
+            activuer sur une cible réelle.
+
+endmenu

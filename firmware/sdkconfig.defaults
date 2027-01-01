@@ -1,6 +1,12 @@
-# Configuration ESP-IDF par défaut pour le firmware motor_control v2.
+# Configuration ESP-IDF par défaut pour le firmware motor_control.
 # Appliquée à la création du sdkconfig (premier build).
 
 # Driver Ethernet OpenCores (OpenEth) : indispensable pour que le firmware
 # communique en UDP avec le simulateur lorsque le firmware tourne sous QEMU.
 CONFIG_ETH_USE_OPENETH=y
+
+# Hooks de test du firmware (CMD_TEST_HANG pour TEST-S-111 / REQ-SAFE-009).
+# Utiles uniquement sous QEMU/simulateur — ne jamais activer sur cible réelle.
+# NOTE : si le sdkconfig existe déjà, l'ajouter manuellement ou supprimer
+# firmware/sdkconfig pour le régénérer depuis ce fichier.
+CONFIG_MC_TEST_HOOKS=y

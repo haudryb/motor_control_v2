@@ -1,7 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/home/yanbra/workspace/motor_control_v2/simulator/build/cmake_install.cmake"
-	],
-	"Parallel" : false
-}

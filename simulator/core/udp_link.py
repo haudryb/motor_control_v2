@@ -9,8 +9,19 @@
 #   - ENVOIE sur le port esp_port (5000) les données capteurs vers l'ESP32
 #
 # Le module utilise des threads pour ne pas bloquer la boucle principale :
-#   - Un thread de réception (écoute les tensions de l'ESP32)
+#   - Un thread de réception (écoute les tensions, la télémétrie d'état et
+#     les résultats de configuration venant de l'ESP32)
 #   - La méthode send_sensors() est appelée depuis le thread principal
+#
+# Démultiplexage des trames ESP32 → simulateur PAR TAILLE (spec §2.5,
+# toutes les tailles sont distinctes) sur le port sim_port :
+#   - 12 octets  → VoltageFrame      (callback on_voltage_received)
+#   - 48 octets  → StatusFrame       (callback on_status_received)
+#   - 24 octets  → ConfigApplyResult (callback on_config_result)
+#
+# L'envoi des commandes interface → ESP32 (CommandFrame) se fait vers le
+# port esp_cmd_port via send_command() (ou via CommandClient, qui encapsule
+# son propre socket d'émission).
 #
 # Le protocole des trames est défini dans shared/protocol.py (source unique).
 # =============================================================================
@@ -20,7 +31,8 @@ import threading
 import time
 from typing import Optional, Callable
 
-from protocol import SensorFrame, VoltageFrame
+from protocol import (SensorFrame, VoltageFrame, CommandFrame, StatusFrame,
+                      ConfigApplyResult)
 
 
 # -----------------------------------------------------------------------------
@@ -60,7 +72,7 @@ class UdpLink:
     """
 
     def __init__(self, local_port: int, remote_host: str, remote_port: int,
-                 timeout_seconds: float = 2.0):
+                 timeout_seconds: float = 2.0, remote_cmd_port: int = 5002):
         """Initialise la liaison UDP.
 
         Args:
@@ -68,12 +80,17 @@ class UdpLink:
             remote_host: Adresse IP du firmware ESP32
                          - "127.0.0.1" si QEMU est sur la même machine
                          - "10.0.2.15" si le firmware est sous QEMU (IP invité)
-            remote_port: Port distant d'envoi (écoute du firmware ESP32)
+            remote_port: Port distant d'envoi capteurs (écoute du firmware ESP32,
+                         network.esp_port)
             timeout_seconds: Délai sans réception avant de passer en état TIMEOUT
+            remote_cmd_port: Port distant d'envoi des COMMANDES interface → ESP32
+                             (network.esp_cmd_port, 5002 par défaut) — distinct
+                             du port capteurs (spec §2.5)
         """
         self.local_port = local_port
         self.remote_host = remote_host
         self.remote_port = remote_port
+        self.remote_cmd_port = remote_cmd_port
         self.timeout_seconds = timeout_seconds
 
         # Socket UDP
@@ -83,13 +100,17 @@ class UdpLink:
         self._rx_thread: Optional[threading.Thread] = None
         self._running = False
 
-        # Dernières tensions reçues (protégé par lock)
+        # Dernières trames reçues (protégé par lock)
         self._lock = threading.Lock()
         self._last_voltage: VoltageFrame = VoltageFrame(0.0, 0.0, 0.0)
+        self._last_status: Optional[StatusFrame] = None
+        self._last_config_result: Optional[ConfigApplyResult] = None
         self._last_rx_time: float = 0.0
 
         # Callbacks
         self.on_voltage_received: Optional[Callable[[VoltageFrame], None]] = None
+        self.on_status_received: Optional[Callable[[StatusFrame], None]] = None
+        self.on_config_result: Optional[Callable[[ConfigApplyResult], None]] = None
         self.on_state_changed: Optional[Callable[[str], None]] = None
 
         # État de la liaison
@@ -109,6 +130,18 @@ class UdpLink:
         """Dernières tensions reçues de l'ESP32 (thread-safe)."""
         with self._lock:
             return self._last_voltage
+
+    @property
+    def last_status(self) -> Optional[StatusFrame]:
+        """Dernier StatusFrame reçu de l'ESP32 (thread-safe, None si aucun)."""
+        with self._lock:
+            return self._last_status
+
+    @property
+    def last_config_result(self) -> Optional[ConfigApplyResult]:
+        """Dernier ConfigApplyResult reçu (thread-safe, None si aucun)."""
+        with self._lock:
+            return self._last_config_result
 
     @property
     def is_connected(self) -> bool:
@@ -188,6 +221,26 @@ class UdpLink:
         except OSError:
             return False
 
+    def send_command(self, frame: CommandFrame) -> bool:
+        """Envoie une trame de commande vers le port commandes du firmware
+        (remote_cmd_port, distinct du port capteurs) — spec §2.5.
+
+        Args:
+            frame: CommandFrame à envoyer (CRC calculé dans pack())
+
+        Returns:
+            bool: True si l'envoi a réussi, False sinon
+        """
+        if self._socket is None:
+            return False
+
+        try:
+            self._socket.sendto(frame.pack(),
+                                (self.remote_host, self.remote_cmd_port))
+            return True
+        except OSError:
+            return False
+
     # -------------------------------------------------------------------------
     # Réception (ESP32 → simulateur) — thread dédié
     # -------------------------------------------------------------------------
@@ -195,34 +248,63 @@ class UdpLink:
     def _rx_loop(self) -> None:
         """Boucle du thread de réception.
 
-        Écoute en permanence les paquets UDP entrants, les désérialise
-        en VoltageFrame, et notifie via le callback on_voltage_received.
+        Écoute en permanence les paquets UDP entrants sur le port sim_port et
+        les DÉMULTIPLEXE PAR TAILLE (spec §2.5, tailles toutes distinctes) :
+          - 12 octets  → VoltageFrame      → callback on_voltage_received
+                         (utilisé par PhysicsEngine — comportement inchangé)
+          - 48 octets  → StatusFrame       → callback on_status_received
+          - 24 octets  → ConfigApplyResult → callback on_config_result
 
-        Met également à jour l'état de la liaison (CONNECTED/TIMEOUT).
+        Met également à jour l'état de la liaison (CONNECTED/TIMEOUT) sur
+        toute trame valide reçue.
         """
         while self._running:
             try:
                 data, addr = self._socket.recvfrom(1024)
 
-                # Désérialiser la trame
-                try:
-                    frame = VoltageFrame.unpack(data)
-                except ValueError:
-                    # Trame de taille incorrecte — ignorer silencieusement
+                # --- Démultiplexage par taille (spec §2.5) ---
+                if len(data) == VoltageFrame.SIZE:
+                    try:
+                        frame = VoltageFrame.unpack(data)
+                    except ValueError:
+                        continue  # trame corrompue — ignorer
+                    with self._lock:
+                        self._last_voltage = frame
+                        self._last_rx_time = time.time()
+                    if self._state != LinkState.CONNECTED:
+                        self._set_state(LinkState.CONNECTED)
+                    if self.on_voltage_received is not None:
+                        self.on_voltage_received(frame)
+
+                elif len(data) == StatusFrame.SIZE:
+                    try:
+                        status = StatusFrame.unpack(data)
+                    except ValueError:
+                        continue  # trame corrompue — ignorer
+                    with self._lock:
+                        self._last_status = status
+                        self._last_rx_time = time.time()
+                    if self._state != LinkState.CONNECTED:
+                        self._set_state(LinkState.CONNECTED)
+                    if self.on_status_received is not None:
+                        self.on_status_received(status)
+
+                elif len(data) == ConfigApplyResult.SIZE:
+                    try:
+                        result = ConfigApplyResult.unpack(data)
+                    except ValueError:
+                        continue  # trame corrompue — ignorer
+                    with self._lock:
+                        self._last_config_result = result
+                        self._last_rx_time = time.time()
+                    if self._state != LinkState.CONNECTED:
+                        self._set_state(LinkState.CONNECTED)
+                    if self.on_config_result is not None:
+                        self.on_config_result(result)
+
+                else:
+                    # Taille inconnue — ignorer silencieusement
                     continue
-
-                # Mettre à jour l'état partagé
-                with self._lock:
-                    self._last_voltage = frame
-                    self._last_rx_time = time.time()
-
-                # Passer en état CONNECTED si ce n'était pas déjà le cas
-                if self._state != LinkState.CONNECTED:
-                    self._set_state(LinkState.CONNECTED)
-
-                # Notifier le callback
-                if self.on_voltage_received is not None:
-                    self.on_voltage_received(frame)
 
             except socket.timeout:
                 # Timeout normal : vérifier si on est toujours connecté

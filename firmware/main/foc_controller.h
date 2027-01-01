@@ -2,23 +2,27 @@
  * foc_controller.h — Contrôleur FOC (Field-Oriented Control) pour PMSM
  *
  * Ce module implémente la boucle de contrôle vectoriel d'un moteur
- * synchrone à aimants permanents (PMSM).
+ * synchrone à aimants permanents (PMSM), INTÉGRÉE à la machine à états de
+ * sécurité (safety_manager.c, spec §2.1) :
  *
- * Principe du FOC :
- *   1. Mesurer les courants triphasés (ia, ib) et la position rotor (theta_m)
- *   2. Transformer dans le repère tournant (Clarke puis Park) → courants Id, Iq
- *   3. Réguler Id et Iq avec des correcteurs PI
- *   4. Transformer les tensions de commande en repère stator (Park inverse, Clarke inverse)
- *   5. Appliquer les tensions triphasées au moteur
+ *   1. Poll des commandes interface (non bloquant, spec §3.2)
+ *   2. Lecture des capteurs via motor_hal_read_sensors()
+ *   3. Calcul de theta_e (corrigé de sensor_offset_elec, REQ-SAFE-007) et
+ *      estimation de la vitesse mecanique
+ *   4. Transformées de Clarke et Park → courants Id, Iq mesurés
+ *   5. mc_sm_update() : commandes, défauts, machine à états, consignes
+ *      effectives clampées (REQ-SAFE-001..010)
+ *   6. Si sorties autorisées (ARMED/RUNNING uniquement, REQ-SAFE-010) :
+ *      régulation PI sur les consignes effectives, transformées inverses,
+ *      clamp des tensions à ±ABS_VMAX (REQ-SAFE-003), écriture HAL
+ *      Sinon : tensions à zéro (REQ-SAFE-001)
+ *   7. Télémétrie : StatusFrame à chaque itération (≥ 10 Hz requis,
+ *      REQ-FONC-004) + ConfigApplyResult si un batch de config vient
+ *      d'être traité (REQ-SAFE-005)
  *
- * Avantages du FOC :
- *   - Contrôle indépendant du flux (Id) et du couple (Iq)
- *   - Couple proportionnel à Iq, comme dans un moteur DC
- *   - Réponse dynamique rapide et précise
- *
- * Ce module est indépendante du matériel : il appelle motor_hal_* pour
- * lire les sensors et écrire les tensions, ce qui permet de l'utiliser
- * avec le simulateur UDP ou le hardware réel sans modification.
+ * Ce module dépend du HAL (motor_hal_*) et d'ESP-IDF (esp_log) : il est
+ * compilé pour la cible/QEMU. La logique pure (maths, machine à états,
+ * validation) reste dans foc_libs/ et les modules C purs, testés côté hôte.
  */
 
 #ifndef FOC_CONTROLLER_H
@@ -27,39 +31,17 @@
 #include "esp_err.h"
 #include "motor_hal.h"
 #include "foc_pi.h"
+#include "foc_math.h"
+#include "app_config.h"
+#include "safety_manager.h"
+#include "command_link.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * @brief Configuration du contrôleur FOC
- *
- * Tous les paramètres sont regroupés dans cette structure pour permettre
- * une configuration centralisée (issue de config/default.yaml).
- */
-typedef struct {
-    /** Nombre de paires de pôles du moteur (pour calcul theta_e = theta_m * p) */
-    int pole_pairs;
-
-    /** Configuration du régulateur PI pour l'axe D (flux) */
-    foc_pi_config_t pi_d;
-
-    /** Configuration du régulateur PI pour l'axe Q (couple) */
-    foc_pi_config_t pi_q;
-
-    /** Consigne de courant D en Ampères (généralement 0 pour PMSM de surface) */
-    float id_reference;
-
-    /** Consigne de courant Q en Ampères (proportionnelle au couple demandé) */
-    float iq_reference;
-} foc_config_t;
-
-/**
- * @brief État interne du contrôleur FOC
- *
- * Contient les états des régulateurs PI et les dernières valeurs mesurées.
- * Ces données doivent persister entre les appels à foc_controller_step().
+ * État interne du contrôleur FOC (persiste entre les itérations).
  */
 typedef struct {
     /** État du régulateur PI axe D (terme intégral) */
@@ -68,57 +50,54 @@ typedef struct {
     /** État du régulateur PI axe Q (terme intégral) */
     foc_pi_state_t pi_q_state;
 
-    /** Dernières mesures capteurs (pour diagnostic/télémétrie) */
+    /** Dernières mesures capteurs (diagnostic/télémétrie) */
     sensors_data_t last_sensors;
 
-    /** Dernières tensions appliquées (pour diagnostic/télémétrie) */
+    /** Dernières tensions appliquées (diagnostic/télémétrie) */
     voltage_t last_voltage;
 
-    /** Compteur d'erreurs de lecture consécutives (pour détection de panne) */
-    uint32_t read_error_count;
+    /** Dernier angle électrique et son sinus/cosinus (réutilisés pour les tensions) */
+    float last_theta_e;
+    foc_sincosth_t last_sc;
+
+    /* --- Estimation de la vitesse mécanique (différence finie sur theta_m
+     * déroulé + filtre passe-bas ; borne de Nyquist : |omega| < π/dt, soit
+     * 314 rad/s à 10 ms — cohérent avec ABS_OMEGA_MAX) --- */
+    float prev_theta_m;
+    bool prev_theta_valid;
+    float omega_est;
+
+    /** Front montant de l'alerte dérive d'angle (log une fois, REQ-SAFE-007) */
+    bool prev_drift_alert;
 } foc_state_t;
 
 /**
- * @brief Initialise le contrôleur FOC
- *
- * Réinitialise les états des régulateurs PI et copie la configuration.
- * Doit être appelée une fois au démarrage avant foc_controller_step().
+ * Initialise le contrôleur FOC (intégrateurs PI à zéro, estimations à zéro).
  *
  * @param[out] state   État du contrôleur à initialiser
- * @param[in]  config  Configuration à appliquer
  */
-void foc_controller_init(foc_state_t *state, const foc_config_t *config);
+void foc_controller_init(foc_state_t *state);
 
 /**
- * @brief Exécute une itération de la boucle FOC
+ * Exécute une itération complète de la boucle FOC + sécurité.
  *
- * Cette fonction réalise un cycle complet de contrôle :
- *   1. Lecture des sensors via motor_hal_read_sensors()
- *   2. Calcul de l'angle électrique theta_e
- *   3. Transformées de Clarke et Park
- *   4. Régulation PI sur les axes D et Q
- *   5. Transformées inverses (Park puis Clarke)
- *   6. Écriture des tensions via motor_hal_write_voltage()
+ * Séquencement (une itération = une période FOC, horloge virtuelle §4.0) :
+ *   poll commandes → lecture capteurs → mesures dq/omega → mc_sm_update
+ *   → tensions (PI + clamps si autorisées, zéro sinon) → télémétrie.
  *
- * En cas d'échec de lecture des sensors (timeout, erreur réseau), les
- * tensions sont mises à zéro par sécurité et le compteur d'erreurs est
- * incrémenté.
- *
- * @param[in,out] state   État du contrôleur (modifié par l/itération)
- * @param[in]     config  Configuration (peut être modifiée à chaud)
- * @return ESP_OK si le cycle s'est déroulé normalement, ESP_FAIL si erreur capteur
- *
- * @note Cette fonction est prévue pour être appelée périodiquement à une
- *       fréquence fixe (typiquement 100 Hz = 10 ms) depuis une tâche FreeRTOS.
+ * @param[in,out] state      État du contrôleur
+ * @param[in,out] config     Configuration runtime (mutable : configs à chaud
+ *                           validées et annulation de consigne sur STOP/deadman)
+ * @param[in,out] sm         Safety manager (machine à états)
+ * @param[in,out] cmd_queue  File des commandes reçues (remplie par le poll HAL)
+ * @return ESP_OK si les capteurs ont été lus, ESP_FAIL sinon (les tensions
+ *         ont dans tous les cas été écrites — à zéro en cas de défaut)
  */
-esp_err_t foc_controller_step(foc_state_t *state, const foc_config_t *config);
+esp_err_t foc_controller_step(foc_state_t *state, app_config_t *config,
+                              mc_sm_t *sm, mc_cmd_queue_t *cmd_queue);
 
 /**
- * @brief Réinitialise les régulateurs PI (remise à zéro des intégrateurs)
- *
- * Utile lors d'un arrêt d'urgence ou d'un changement de mode de contrôle.
- *
- * @param[in,out] state  État du contrôleur à réinitialiser
+ * Réinitialise les régulateurs PI (remise à zéro des intégrateurs).
  */
 void foc_controller_reset(foc_state_t *state);
 

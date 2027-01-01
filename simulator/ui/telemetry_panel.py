@@ -2,33 +2,56 @@
 # telemetry_panel.py — Panel d'affichage de la télémétrie moteur
 # =============================================================================
 # Ce widget affiche en temps réel les grandeurs physiques du moteur :
-#   - Courants (Id, Iq, Ia, Ib, Ic)
+#   - Courants (Id, Iq, Ia, Ib, Ic) — snapshot simulateur
 #   - Vitesse (rad/s et tr/min)
 #   - Couple électromagnétique
 #   - Angles (électrique et mécanique)
+#   - Valeurs FIRMWARE (REQ-FONC-004) : id_meas, iq_meas, omega_meas
+#     depuis les StatusFrame reçues du firmware
+#   - Bouton « Export CSV » (signal export_csv_clicked) pour l'historisation
+#     (REQ-FONC-004 / TEST-S-122, export réalisé par TelemetryLogger)
 #   - État de la liaison UDP
 #
-# Les valeurs sont mises à jour à la fréquence d'affichage (24 FPS)
-# depuis le thread UI, en lisant le buffer thread-safe du PhysicsEngine.
+# Les valeurs simulateur sont mises à jour à la fréquence d'affichage
+# (24 FPS) depuis le thread UI, en lisant le buffer thread-safe du
+# PhysicsEngine. Les valeurs firmware sont mises à jour à chaque StatusFrame
+# reçue (marshalée vers le thread UI par MainWindow).
 # =============================================================================
 
+import os
+import sys
+
 from PyQt6 import QtWidgets, QtCore
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "core"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "..", "shared"))
+
 from motor_model import MotorSnapshot
+from protocol import StatusFrame
 
 
 class TelemetryPanel(QtWidgets.QGroupBox):
     """Panel d'affichage des grandeurs physiques du moteur.
 
     Affiche sous forme de tableau les valeurs instantanées :
-      - Courants dans les repères (d,q) et (a,b,c)
+      - Courants dans les repères (d,q) et (a,b,c) — snapshot simulateur
       - Vitesse mécanique en rad/s et tr/min
       - Couple électromagnétique
       - Position angulaire
+      - Valeurs firmware (id_meas, iq_meas, omega_meas) — StatusFrame (REQ-FONC-004)
+
+    Signaux émis :
+        export_csv_clicked: Demande d'export CSV de l'historique télémétrie
 
     Example:
         >>> panel = TelemetryPanel()
         >>> panel.update_values(snapshot)
+        >>> panel.update_firmware_values(status_frame)
     """
+
+    export_csv_clicked = QtCore.pyqtSignal()
 
     def __init__(self, parent=None):
         """Initialise le panel de télémétrie."""
@@ -76,6 +99,27 @@ class TelemetryPanel(QtWidgets.QGroupBox):
         layout.addRow("Angle électrique θe", self.theta_e_label)
         layout.addRow("Angle mécanique θm", self.theta_m_label)
 
+        # Séparateur
+        line3 = QtWidgets.QFrame()
+        line3.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        layout.addRow(line3)
+
+        # --- Valeurs firmware (StatusFrame, REQ-FONC-004) ---
+        self.fw_id_label = QtWidgets.QLabel("—")
+        self.fw_iq_label = QtWidgets.QLabel("—")
+        self.fw_omega_label = QtWidgets.QLabel("—")
+
+        layout.addRow("<b>Firmware — Id mesuré</b>", self.fw_id_label)
+        layout.addRow("<b>Firmware — Iq mesuré</b>", self.fw_iq_label)
+        layout.addRow("<b>Firmware — Vitesse mesurée</b>", self.fw_omega_label)
+
+        # --- Bouton Export CSV (REQ-FONC-004 / TEST-S-122) ---
+        self.export_btn = QtWidgets.QPushButton("Export CSV")
+        self.export_btn.setToolTip(
+            "Exporte l'historique télémétrie (snapshot + StatusFrame) en CSV")
+        self.export_btn.clicked.connect(self.export_csv_clicked.emit)
+        layout.addRow(self.export_btn)
+
     def update_values(self, snapshot: MotorSnapshot) -> None:
         """Met à jour toutes les valeurs affichées.
 
@@ -97,6 +141,19 @@ class TelemetryPanel(QtWidgets.QGroupBox):
         # Angles
         self.theta_e_label.setText(f"{snapshot.theta_e:.3f} rad")
         self.theta_m_label.setText(f"{snapshot.theta_m:.3f} rad")
+
+    def update_firmware_values(self, status: StatusFrame) -> None:
+        """Met à jour les valeurs mesurées par le firmware (REQ-FONC-004).
+
+        Appelé à chaque StatusFrame reçue (marshalée vers le thread UI
+        par MainWindow).
+
+        Args:
+            status: Trame de télémétrie d'état reçue du firmware
+        """
+        self.fw_id_label.setText(f"{status.id_meas:+.3f} A")
+        self.fw_iq_label.setText(f"{status.iq_meas:+.3f} A")
+        self.fw_omega_label.setText(f"{status.omega_meas:+.2f} rad/s")
 
 
 class LinkStatusPanel(QtWidgets.QGroupBox):

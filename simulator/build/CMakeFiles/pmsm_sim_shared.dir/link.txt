@@ -1,1 +1,0 @@
-/usr/bin/cc -fPIC -O3 -DNDEBUG -shared -Wl,--dependency-file=CMakeFiles/pmsm_sim_shared.dir/link.d -Wl,-soname,libpmsm_sim_shared.so -o libpmsm_sim_shared.so CMakeFiles/pmsm_sim_shared.dir/home/yanbra/workspace/motor_control_v2/foc_libs/src/foc_math.c.o CMakeFiles/pmsm_sim_shared.dir/home/yanbra/workspace/motor_control_v2/foc_libs/src/pmsm_sim.c.o  -lm

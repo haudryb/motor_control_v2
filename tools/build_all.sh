@@ -57,31 +57,17 @@ echo -e "${GREEN}   OK: libpmsm_sim_shared.so générée${NC}"
 echo ""
 
 # -----------------------------------------------------------------------------
-# Étape 2 : Header de configuration C depuis YAML
+# Étape 2 : Headers C générés (config validée + table paramètres + protocole)
 # -----------------------------------------------------------------------------
-echo -e "${YELLOW}[2/4] Génération du header de configuration C...${NC}"
+echo -e "${YELLOW}[2/4] Génération des headers C (config validée REQ-SAFE-005)...${NC}"
 cd "$PROJECT_ROOT"
-python3 -c "
-import sys
-sys.path.insert(0, 'simulator/core')
-from config_loader import load_config, config_to_c_defines
-
-config = load_config()
-header = config_to_c_defines(config)
-
-output_path = 'firmware/main/config_generated.h'
-with open(output_path, 'w') as f:
-    f.write(header)
-print(f'   OK: {output_path} généré')
-"
+./tools/generate_config.sh
 echo ""
 
 # -----------------------------------------------------------------------------
-# Étape 3 : Header de protocole C
+# Étape 3 : Header de protocole C (déjà régénéré par generate_config.sh)
 # -----------------------------------------------------------------------------
-echo -e "${YELLOW}[3/4] Génération du header de protocole C...${NC}"
-cd "$PROJECT_ROOT"
-python3 shared/protocol.py
+echo -e "${YELLOW}[3/4] Headers de protocole à jour (shared/protocol.h, shared/config_params.h)${NC}"
 echo ""
 
 # -----------------------------------------------------------------------------

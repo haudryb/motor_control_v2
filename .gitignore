@@ -1,0 +1,36 @@
+# =============================================================================
+# .gitignore — motor_control_v2 (spec §5.7 : repo propre)
+# =============================================================================
+# Fichiers générés VOLONTAIREMENT trackés (sources de vérité Python) :
+#   shared/protocol.h                      (généré depuis shared/protocol.py)
+#   firmware/main/config_generated.h       (généré depuis config/default.yaml
+#                                           + shared/config_params.py)
+#   firmware/sdkconfig.defaults            (config ESP-IDF de référence)
+#   .vscode/settings.json                  (settings partagés d'équipe)
+# Tout le reste des artefacts de build/génération est ignoré ci-dessous.
+# =============================================================================
+
+# --- Build (tous niveaux) ---
+build/
+firmware/managed_components/
+firmware/dependencies.lock
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.pyo
+
+# --- Journaux ---
+*.log
+
+# --- ESP-IDF (sdkconfig régénéré depuis sdkconfig.defaults) ---
+firmware/sdkconfig
+
+# --- Éditeur : on ignore .vscode/ SAUF les settings partagés ---
+.vscode/*
+!.vscode/settings.json
+
+# --- Système ---
+.DS_Store
+*.swp
+*~

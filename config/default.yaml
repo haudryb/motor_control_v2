@@ -7,10 +7,19 @@
 # Les sections sont :
 #   - network     : configuration réseau (ports, IPs pour QEMU/simulateur)
 #   - motor       : paramètres physiques du moteur PMSM
-#   - control     : paramètres de la boucle de contrôle FOC (gains PI, périodes)
+#   - control     : paramètres de la boucle de contrôle FOC (gains PI, périodes,
+#                   paramètres de sécurité)
 #   - simulation  : paramètres du simulateur (pas de temps, FPS d'affichage)
 #   - hal         : backend matériel (udp pour QEMU, real pour hardware réel)
 #   - qemu        : configuration du lancement QEMU
+#
+# Classification chaud/froid et bornes de validation : spec §2.4, table source
+# unique dans shared/config_params.py. Un paramètre "froid" modifié à chaud
+# est rejeté avec le message « paramètre froid, redémarrage requis ».
+#
+# Les limites absolues (REQ-SAFE-003 : ABS_IQ_REF_MAX, ABS_OMEGA_MAX, ABS_VMAX)
+# ne sont PAS dans ce fichier : elles sont compilées dans
+# firmware/main/safety_limits.h et clamping toute valeur qui dépasserait.
 # =============================================================================
 
 network:
@@ -18,10 +27,16 @@ network:
   qemu_host_ip: "10.0.2.2"
   # Port UDP sur lequel le firmware ESP32 écoute (réception des sensors)
   esp_port: 5000
-  # Port UDP sur lequel le simulateur Python écoute (réception des tensions)
+  # Port UDP sur lequel le simulateur Python écoute (réception des tensions
+  # et de la télémétrie StatusFrame / ConfigApplyResult)
   sim_port: 5001
+  # Port UDP sur lequel le firmware ESP32 écoute les commandes de l'interface
+  # (CommandFrame : ARM/DISARM/SET_IQ/STOP/ACK/HEARTBEAT/SET_CONFIG) — spec §2.5
+  esp_cmd_port: 5002
   # Timeout en millisecondes pour la réception UDP côté firmware
   # Si aucune trame reçue dans ce délai, les tensions sont mises à zéro (sécurité)
+  # Cohérence validée au chargement (REQ-SAFE-005) :
+  #   période trame sim (physics_dt × substeps) < recv_timeout_ms < foc_period_ms
   recv_timeout_ms: 8
 
 motor:
@@ -39,64 +54,93 @@ motor:
   J: 0.01
   # Coefficient de frottements visqueux en N.m.s/rad
   B: 0.01
+  # Offset électrique du capteur de position en radians (CHAUD, REQ-SAFE-007)
+  # Corrige theta_e = theta_m * pole_pairs + sensor_offset_elec
+  sensor_offset_elec: 0.0
 
 control:
-  # Période de la boucle FOC en millisecondes (100 Hz = 10 ms)
+  # Période de la boucle FOC en millisecondes (100 Hz = 10 ms) — FROID
   foc_period_ms: 10
-  # Période du superviseur système en millisecondes (1 Hz = 1000 ms)
+  # Période du superviseur système en millisecondes (1 Hz = 1000 ms) — FROID
   supervisor_period_ms: 1000
-  # Régulateur PI pour l'axe D (flux)
+  # Régulateur PI pour l'axe D (flux) — gains CHAUDS (bornes §2.4 : Kp 0/500, Ki 0/50000)
+  # Défauts spec §2.4 / REQ-FONC-012 : Kp=1, Ki=140 (dimensionnés stabilité 100 Hz en sim)
   pi_d:
-    Kp: 15.0      # Gain proportionnel en V/A
-    Ki: 1500.0    # Gain intégral en V/(A.s)
-    Vmax: 24.0    # Tension maximale (limite de saturation et anti-windup)
-  # Régulateur PI pour l'axe Q (couple)
+    Kp: 1.0       # Gain proportionnel en V/A
+    Ki: 140.0     # Gain intégral en V/(A.s)
+    Vmax: 24.0    # Tension maximale (bornée par ABS_VMAX compilé, REQ-SAFE-003)
+  # Régulateur PI pour l'axe Q (couple) — CHAUD
   pi_q:
-    Kp: 15.0
-    Ki: 1500.0
+    Kp: 1.0
+    Ki: 140.0
     Vmax: 24.0
-  # Consigne de courant Q en Ampères (couple demandé)
+  # Consigne de courant Q en Ampères (CHAUD, clampée à ±ABS_IQ_REF_MAX = ±2 A)
   # Iq > 0 => couple moteur, Iq < 0 => couple résistant (frein)
-  Iq_reference: 1.0
-  # Consigne de courant D en Ampères (généralement 0 pour un PMSM de surface)
+  #
+  # PROPOSITION de changement de défaut (directive §5.6, signalée) : la spec
+  # §2.4 indique un défaut de 1.0 A, mais avec une consigne non nulle au boot,
+  # la transition ARMED→RUNNING (§2.1) serait immédiate dès le ARM — couple
+  # dès l'armement, risque R9 « démarrage intempestif » de la FMEA et parcours
+  # ARM/START de REQ-FONC-006 dégénéré. Défaut retenu : 0.0 A (le couple
+  # n'est appliqué qu'après START/SET_IQ explicite). À arbitrer par le
+  # propriétaire du projet.
+  Iq_reference: 0.0
+  # Consigne de courant D en Ampères (CHAUD, bornes §2.4 : -2/+2)
   Id_reference: 0.0
+  # Durée de la rampe d'arrêt à zéro en ms (CHAUD, bornes 0/2000, REQ-SAFE-004)
+  stop_ramp_ms: 50
+  # Timeout deadman en ms (FROID, bornes 50/10000, REQ-SAFE-004) :
+  # sans trame de commande valide (consigne ou heartbeat) pendant ce délai,
+  # la consigne de couple rampe à zéro puis passage en IDLE
+  deadman_timeout_ms: 500
+  # Perte capteurs persistante avant passage en FAULT en ms (FROID, bornes 10/5000,
+  # REQ-SAFE-002) : les tensions passent à zéro dès la première itération en défaut
+  sensor_loss_fault_ms: 100
+  # Vitesse max autorisant la transition IDLE→ARMED en rad/s (FROID, bornes
+  # 0/ABS_OMEGA_MAX, REQ-SAFE-006)
+  arm_max_omega: 5.0
+  # Seuil de surintensité LOGIQUE en A (FROID, REQ-SAFE-008) : au-delà, coupure
+  # immédiate + FAULT. Ne remplace pas une protection matérielle (hors périmètre).
+  overcurrent_a: 4.0
+  # Seuil d'alerte de dérive d'angle en rad (FROID, REQ-SAFE-007) : alerte journalisée
+  # si l'erreur d'angle estimée (Id mesuré non nul à consigne Id=0) dépasse ce seuil
+  angle_drift_warn_rad: 0.3
 
 simulation:
-  # Pas de temps d'intégration physique en secondes
-  # Plus petit = plus précis mais plus gourmand en CPU
-  # 0.0001 s (100 µs) est un bon compromis pour un moteur à forte inductance
+  # Pas de temps d'intégration physique en secondes (CHAUD, bornes 1e-5/1e-3)
   physics_dt: 0.0001
-  # Nombre de sub-steps physiques par itération de la boucle physique.
+  # Nombre de sub-steps physiques par itération de la boucle physique (CHAUD, 1/500).
   # La trame capteurs est envoyée à l'ESP32 à chaque itération, soit tous les
   # physics_dt × substeps_per_frame secondes. Cette période doit rester
   # INFÉRIEURE au timeout de réception du firmware (network.recv_timeout_ms)
   # et à sa période FOC (control.foc_period_ms), sinon le fail-safe du
-  # firmware coupe les tensions en continu.
+  # firmware coupe les tensions en continu (validé par REQ-SAFE-005 / TEST-S-127).
   # 50 × 100 µs = 5 ms < 8 ms (timeout) < 10 ms (période FOC).
   substeps_per_frame: 50
-  # Fréquence d'affichage maximale en images par seconde
-  # L'œil humain ne distingue pas au-delà de ~24 img/s
-  # Mettre plus haut gaspille du CPU sans bénéfice visuel
+  # Fréquence d'affichage maximale en images par seconde (CHAUD, 1/60)
   display_fps: 24
-  # Couple de charge appliqué au moteur en N.m (0 = à vide)
+  # Couple de charge appliqué au moteur en N.m (CHAUD, -10/+10, 0 = à vide)
   load_torque: 0.0
 
 hal:
-  # Backend matériel utilisé par le firmware :
+  # Backend matériel utilisé par le firmware (FROID, REQ-FONC-002) :
   #   "udp"  : communication UDP avec le simulateur (QEMU ou PC)
-  #   "real" : accès direct au hardware (GPIO/ADC/PWM) — non implémenté pour l'instant
+  #   "real" : accès direct au hardware (GPIO/ADC/PWM) — stub, évolution §6
+  # Un backend inconnu provoque un échec propre au démarrage avec message explicite.
   backend: "udp"
 
 qemu:
   # Section informative : le lancement réel de QEMU est délégué à
   # tools/run_qemu.sh, qui utilise "idf.py qemu" (image flash fusionnée,
-  # eFuse, réseau OpenEth avec redirection UDP 127.0.0.1:5000 -> ESP32:5000
-  # pour les capteurs ; les tensions repartent vers 10.0.2.2:5001 sans
-  # redirection, 10.0.2.2 étant la passerelle hôte de QEMU).
+  # eFuse, réseau OpenEth avec redirection UDP :
+  #   127.0.0.1:5000 -> ESP32:5000  (trames capteurs)
+  #   127.0.0.1:5002 -> ESP32:5002  (trames de commande interface)
+  # les tensions/télémétrie repartent vers 10.0.2.2:5001 sans redirection,
+  # 10.0.2.2 étant la passerelle hôte de QEMU).
   executable: "qemu-system-xtensa"
   machine: "esp32"
   firmware_path: "firmware/build/esp32-pmsm-foc.bin"
   extra_args:
     - "-nographic"
     - "-nic"
-    - "user,model=open_eth,hostfwd=udp:127.0.0.1:5000-:5000"
+    - "user,model=open_eth,hostfwd=udp:127.0.0.1:5000-:5000,hostfwd=udp:127.0.0.1:5002-:5002"

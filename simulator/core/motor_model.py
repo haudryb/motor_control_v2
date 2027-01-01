@@ -220,6 +220,21 @@ class MotorModel:
         _pmsm_lib.pmsm_sim_init(ctypes.byref(self._state))
         self._theta_m_display = 0.0
 
+    def set_mechanical_angle(self, theta_m: float) -> None:
+        """Positionne l'angle mécanique sans toucher aux autres états.
+
+        Utilisé pour assurer la CONTINUITÉ d'angle lorsqu'un nouveau modèle
+        remplace un précédent dans une boucle de simulation : le contrôleur
+        distant estime la vitesse par différence finie d'angles consécutifs ;
+        un saut d'angle à la permutation serait interprété comme une vitesse
+        instantanée enorme. L'angle électrique interne est aligné sur
+        theta_e = theta_m * p (mod 2π), cohérent avec ce que le contrôleur
+        calcule à partir de theta_m.
+        """
+        two_pi = 2.0 * 3.14159265358979
+        self._theta_m_display = theta_m % two_pi
+        self._state.theta_e = (theta_m * self._params.p) % two_pi
+
     def step(self, va: float, vb: float, vc: float,
              load_torque: float, dt: float) -> None:
         """Exécute un pas d'intégration physique.

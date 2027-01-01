@@ -3,9 +3,14 @@
 # =============================================================================
 # Ce fichier déclare les sources et dépendances du composant "main" pour
 # ESP-IDF. Il référence :
-#   - Les sources locales (main.c, motor_hal.c, foc_controller.c)
+#   - Les sources locales (main.c, motor_hal.c, foc_controller.c,
+#     safety_manager.c, command_link.c, config_validate.c, app_config.c)
 #   - Les bibliothèques partagées foc_libs (maths FOC)
-#   - Le header de protocole partagé (shared/protocol.h)
+#   - Les headers partagés (shared/protocol.h, shared/config_params.h)
+#
+# Les modules C purs (app_config, config_validate, command_link,
+# safety_manager) sont sans dépendance ESP-IDF : ils sont aussi compilés
+# côté hôte pour les tests Unity (tests/host, spec §4.0).
 # =============================================================================
 
 idf_component_register(
@@ -13,6 +18,10 @@ idf_component_register(
         "main.c"
         "motor_hal.c"
         "foc_controller.c"
+        "safety_manager.c"
+        "command_link.c"
+        "config_validate.c"
+        "app_config.c"
         # Bibliothèques FOC partagées (compilées pour ESP32)
         "../../foc_libs/src/foc_math.c"
         "../../foc_libs/src/foc_pi.c"
@@ -20,6 +29,6 @@ idf_component_register(
         "."
         # Headers foc_libs partagés
         "../../foc_libs/include"
-        # Header de protocole généré
+        # Headers partagés générés (protocol.h, config_params.h)
         "../../shared"
 )

@@ -17,6 +17,7 @@ void pmsm_sim_init(pmsm_state_t *state){
     state->Iq=0;
     state->Ia=0;
     state->Ib=0;
+    state->Ic=0;
     state->omega_m=0;
     state->Te=0;
     state->theta_e=0;

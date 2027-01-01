@@ -3,16 +3,24 @@
 # =============================================================================
 # Cette fenêtre intègre tous les aspects du système dans une seule interface :
 #   - Visualisation 2D du moteur (plafonnée à 24 FPS)
-#   - Télémétrie en temps réel (courants, vitesse, couple)
-#   - Commandes (start/stop/reset, consignes Iq, couple de charge)
+#   - Télémétrie en temps réel (courants, vitesse, couple) + valeurs firmware
+#   - Commandes simulation (start/stop/reset) et COMMANDES MOTEUR firmware
+#     (ARM/DISARM/START/STOP/ACK — REQ-FONC-006)
+#   - Machine à états du firmware en temps réel (REQ-FONC-007)
+#   - Configuration à chaud firmware + simulateur (REQ-FONC-005)
+#   - Historisation télémétrie + export CSV (REQ-FONC-004)
+#   - Journal de configuration persistant (REQ-FONC-008)
 #   - Contrôle de QEMU (lancer/arrêter le firmware ESP32)
 #   - État de la liaison UDP
 #   - Console de logs (sorties QEMU + messages système)
+#   - Heartbeat périodique ~150 ms tant que la liaison UDP est active
+#     (REQ-SAFE-004 : sans heartbeat, le deadman ramène le moteur en IDLE)
 #
 # Architecture de threads :
 #   ┌─────────────────────────────────────────────────────────────┐
 #   │  Thread UI (Qt)                                             │
 #   │  - QTimer à 24 FPS pour rafraîchir l'affichage              │
+#   │  - QTimer heartbeat 150 ms (REQ-SAFE-004)                   │
 #   │  - Lit le buffer thread-safe du PhysicsEngine               │
 #   └─────────────────────────────────────────────────────────────┘
 #                            │
@@ -27,8 +35,10 @@
 #                            ▼
 #   ┌─────────────────────────────────────────────────────────────┐
 #   │  Thread Réception UDP (UdpLink)                             │
-#   │  - Écoute les tensions de l'ESP32                           │
-#   │  - Met à jour les tensions courantes                        │
+#   │  - Démultiplexe par taille : tensions (12o), StatusFrame    │
+#   │    (48o), ConfigApplyResult (24o)                           │
+#   │  - StatusFrame/ConfigApplyResult marshallés vers le thread  │
+#   │    UI par signaux Qt                                        │
 #   └─────────────────────────────────────────────────────────────┘
 #                            │
 #                            ▼
@@ -42,7 +52,7 @@
 import os
 import sys
 import time
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from PyQt6 import QtWidgets, QtCore, QtGui
 
@@ -55,11 +65,18 @@ from motor_model import MotorModel, MotorSnapshot
 from udp_link import UdpLink, LinkState
 from physics_engine import PhysicsEngine
 from qemu_manager import QemuManager
-from protocol import SensorFrame, VoltageFrame
+from command_client import CommandClient
+from config_journal import ConfigJournal
+from telemetry_logger import TelemetryLogger
+from config_validator import set_path
+from protocol import SensorFrame, VoltageFrame, ConfigStatus, StatusFrame, ConfigApplyResult
+import config_params as cp
 
 from motor_view import MotorView
 from telemetry_panel import TelemetryPanel, LinkStatusPanel
 from control_panel import ControlPanel
+from state_panel import StateMachinePanel, config_reason_message
+from config_panel import HotConfigPanel
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -67,22 +84,34 @@ class MainWindow(QtWidgets.QMainWindow):
 
     Cette fenêtre orchestre tous les composants :
       - MotorView : visualisation 2D du moteur
-      - TelemetryPanel : affichage des grandeurs physiques
-      - ControlPanel : boutons et consignes
+      - TelemetryPanel : affichage des grandeurs physiques (+ firmware)
+      - ControlPanel : boutons simulation + commandes moteur firmware
+      - StateMachinePanel : machine à états du firmware (REQ-FONC-007)
+      - HotConfigPanel : configuration à chaud (REQ-FONC-005)
       - LinkStatusPanel : état de la connexion UDP
       - QemuManager : contrôle du processus QEMU
       - PhysicsEngine : simulation physique en thread dédié
-      - UdpLink : communication avec le firmware
+      - UdpLink : communication avec le firmware (capteurs + télémétrie)
+      - CommandClient : envoi des commandes vers le port esp_cmd_port
+      - ConfigJournal : journal persistant des configs (REQ-FONC-008)
+      - TelemetryLogger : historisation + export CSV (REQ-FONC-004)
 
     Le rafraîchissement de l'affichage est géré par un QTimer à la
     fréquence configurée (24 FPS par défaut), découplé de la physique
     qui tourne dans son propre thread à haute fréquence.
     """
 
-    # Signaux internes : marshaller les logs et états venant des threads
-    # (QEMU, UDP) vers le thread UI — les widgets Qt ne sont pas thread-safe.
+    # Signaux internes : marshaller les logs, états et trames venant des
+    # threads (QEMU, UDP) vers le thread UI — les widgets Qt ne sont pas
+    # thread-safe.
     _log_signal = QtCore.pyqtSignal(str)
     _qemu_state_signal = QtCore.pyqtSignal(bool)
+    _status_signal = QtCore.pyqtSignal(object)        # StatusFrame
+    _config_result_signal = QtCore.pyqtSignal(object)  # ConfigApplyResult
+
+    # Période du heartbeat interface → firmware (REQ-SAFE-004 : doit rester
+    # bien en dessous de control.deadman_timeout_ms, 500 ms par défaut)
+    HEARTBEAT_PERIOD_MS = 150
 
     def __init__(self, config: Optional[AppConfig] = None):
         """Initialise la fenêtre principale.
@@ -105,6 +134,12 @@ class MainWindow(QtWidgets.QMainWindow):
         # --- Connecter les signaux ---
         self._connect_signals()
 
+        # --- Timer heartbeat (REQ-SAFE-004) : démarré avec la liaison UDP,
+        # créé AVANT l'adoption QEMU car _on_start_simulation peut être
+        # appelé immédiatement ci-dessous.
+        self._heartbeat_timer = QtCore.QTimer(self)
+        self._heartbeat_timer.timeout.connect(self._on_heartbeat_tick)
+
         # --- QEMU déjà lancé (par ./start.sh) ? L'adopter et démarrer la
         # simulation automatiquement pour un lancement en zéro clic.
         if self.qemu_manager.adopt_existing():
@@ -119,6 +154,15 @@ class MainWindow(QtWidgets.QMainWindow):
         display_interval_ms = int(1000 / self.config.simulation.display_fps)
         self._display_timer.start(display_interval_ms)
 
+        # --- Journaliser l'application initiale de la config (REQ-FONC-008) ---
+        self.config_journal.log_startup(self.config)
+        self.log(f"[CFG] Configuration initiale journalisée dans "
+                 f"{self.config_journal.filepath}")
+
+        # --- Afficher les warnings de validation de config au démarrage ---
+        for warning in self.config.warnings:
+            self.log(f"[CFG] AVERTISSEMENT validation : {warning}")
+
         self.setWindowTitle("Simulation FOC — ESP32 PMSM")
         self.resize(1200, 800)
 
@@ -129,6 +173,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _init_components(self) -> None:
         """Crée et initialise les composants métier (modèle, UDP, physique, QEMU)."""
         cfg = self.config
+
+        # Racine du projet (pour les fichiers persistants : journal, CSV)
+        self._project_root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
 
         # --- Modèle moteur ---
         # Paramètres issus de config/default.yaml
@@ -151,6 +199,7 @@ class MainWindow(QtWidgets.QMainWindow):
             remote_host="127.0.0.1",  # QEMU sur la même machine
             remote_port=cfg.network.esp_port,
             timeout_seconds=2.0,
+            remote_cmd_port=cfg.network.esp_cmd_port,  # port commandes (5002)
         )
 
         # --- Moteur physique ---
@@ -162,12 +211,27 @@ class MainWindow(QtWidgets.QMainWindow):
             load_torque=cfg.simulation.load_torque,
         )
 
+        # --- Client de commandes vers le firmware (REQ-FONC-006) ---
+        # Socket UDP d'émission dédié vers 127.0.0.1:esp_cmd_port
+        self.command_client = CommandClient(
+            remote_host="127.0.0.1",
+            remote_port=cfg.network.esp_cmd_port,
+        )
+
+        # --- Journal de configuration persistant (REQ-FONC-008) ---
+        self.config_journal = ConfigJournal(
+            os.path.join(self._project_root, "config_journal.log"))
+
+        # --- Historisation télémétrie + export CSV (REQ-FONC-004) ---
+        self.telemetry_logger = TelemetryLogger()
+
+        # Changements firmware envoyés, en attente du ConfigApplyResult
+        # (pour journaliser AVANT/APRÈS à la confirmation, REQ-FONC-008)
+        self._pending_fw_changes: List[Tuple[str, object, object, str]] = []
+
         # --- Gestionnaire QEMU ---
         # Construire le chemin absolu vers le firmware
-        project_root = os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__)
-        )))
-        firmware_path = os.path.join(project_root, cfg.qemu.firmware_path)
+        firmware_path = os.path.join(self._project_root, cfg.qemu.firmware_path)
 
         self.qemu_manager = QemuManager(
             executable=cfg.qemu.executable,
@@ -201,21 +265,36 @@ class MainWindow(QtWidgets.QMainWindow):
 
         main_layout.addWidget(left_panel, stretch=2)
 
-        # --- Colonne droite : commandes + état + logs ---
+        # --- Colonne droite : commandes + état + config + logs ---
         right_panel = QtWidgets.QWidget()
         right_layout = QtWidgets.QVBoxLayout(right_panel)
-        right_panel.setMaximumWidth(350)
+        right_panel.setMaximumWidth(430)
 
-        # Panel de commandes
+        # Panel de commandes (simulation + moteur firmware)
         self.control_panel = ControlPanel(
             iq_reference=self.config.control.Iq_reference,
             load_torque=self.config.simulation.load_torque,
         )
         right_layout.addWidget(self.control_panel)
 
+        # Panel machine à états firmware (REQ-FONC-007)
+        self.state_panel = StateMachinePanel()
+        right_layout.addWidget(self.state_panel)
+
         # Panel état liaison
         self.link_status_panel = LinkStatusPanel()
         right_layout.addWidget(self.link_status_panel)
+
+        # Panel configuration à chaud (REQ-FONC-005) dans une zone défilante
+        self.config_panel = HotConfigPanel(
+            current_raw=self.config.raw,
+            send_batch=self.command_client.set_config_batch,
+            apply_local=self._apply_simulator_params,
+        )
+        config_scroll = QtWidgets.QScrollArea()
+        config_scroll.setWidgetResizable(True)
+        config_scroll.setWidget(self.config_panel)
+        right_layout.addWidget(config_scroll, stretch=1)
 
         # Console de logs
         log_group = QtWidgets.QGroupBox("Console")
@@ -241,10 +320,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _connect_signals(self) -> None:
         """Connecte les signaux Qt aux slots correspondants."""
-        # --- Boutons simulation ---
-        self.control_panel.start_clicked.connect(self._on_start_simulation)
-        self.control_panel.stop_clicked.connect(self._on_stop_simulation)
-        self.control_panel.reset_clicked.connect(self._on_reset_simulation)
+        # --- Boutons simulation (signaux préfixés simulation_) ---
+        self.control_panel.simulation_start_clicked.connect(self._on_start_simulation)
+        self.control_panel.simulation_stop_clicked.connect(self._on_stop_simulation)
+        self.control_panel.simulation_reset_clicked.connect(self._on_reset_simulation)
+
+        # --- Boutons COMMANDE MOTEUR firmware (REQ-FONC-006) ---
+        self.control_panel.arm_clicked.connect(self._on_arm)
+        self.control_panel.disarm_clicked.connect(self._on_disarm)
+        self.control_panel.start_clicked.connect(self._on_motor_start)
+        self.control_panel.stop_clicked.connect(self._on_motor_stop)
+        self.control_panel.ack_clicked.connect(self._on_ack)
 
         # --- Consignes ---
         self.control_panel.iq_changed.connect(self._on_iq_changed)
@@ -254,14 +340,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.control_panel.qemu_start_clicked.connect(self._on_qemu_start)
         self.control_panel.qemu_stop_clicked.connect(self._on_qemu_stop)
 
-        # --- Marshaller logs/états des threads vers le thread UI ---
+        # --- Configuration à chaud et export CSV ---
+        self.config_panel.config_applied.connect(self._on_config_applied)
+        self.telemetry_panel.export_csv_clicked.connect(self._on_export_csv)
+
+        # --- Marshaller logs/états/trames des threads vers le thread UI ---
         self._log_signal.connect(self._append_log_ui)
         self._qemu_state_signal.connect(self._on_qemu_state_ui)
+        self._status_signal.connect(self._on_status_ui)
+        self._config_result_signal.connect(self._on_config_result_ui)
 
         # --- Callbacks UDP ---
         # UdpLink expose des callbacks Python simples (pas des signaux Qt) :
         # on les affecte directement, comme le fait PhysicsEngine.
+        # NOTE : on_voltage_received appartient à PhysicsEngine (Ne PAS
+        # l'écraser ici) ; on ne prend que les NOUVEAUX callbacks.
         self.udp_link.on_state_changed = self._on_link_state_changed
+        self.udp_link.on_status_received = self._on_status_received
+        self.udp_link.on_config_result = self._on_config_result_received
 
         # --- Callbacks QEMU ---
         self.qemu_manager.on_output = self._on_qemu_output
@@ -310,6 +406,21 @@ class MainWindow(QtWidgets.QMainWindow):
             )
 
     # -------------------------------------------------------------------------
+    # Heartbeat périodique (REQ-SAFE-004)
+    # -------------------------------------------------------------------------
+
+    def _on_heartbeat_tick(self) -> None:
+        """Émet un heartbeat vers le firmware tant que la liaison UDP est active.
+
+        REQ-SAFE-004 : sans trame de commande valide (consigne ou heartbeat)
+        pendant deadman_timeout_ms, le firmware ramène le moteur en IDLE.
+        """
+        if self.udp_link.state == LinkState.DISCONNECTED:
+            self._heartbeat_timer.stop()
+            return
+        self.command_client.heartbeat()
+
+    # -------------------------------------------------------------------------
     # Slots — Commandes simulation
     # -------------------------------------------------------------------------
 
@@ -325,6 +436,11 @@ class MainWindow(QtWidgets.QMainWindow):
             except OSError as e:
                 self.log(f"[UDP] Erreur: {e}")
                 return
+
+        # Heartbeat périodique tant que la liaison UDP est active (REQ-SAFE-004)
+        if not self._heartbeat_timer.isActive():
+            self._heartbeat_timer.start(self.HEARTBEAT_PERIOD_MS)
+            self.log(f"[CMD] Heartbeat activé ({self.HEARTBEAT_PERIOD_MS} ms, REQ-SAFE-004)")
 
         # Démarrer le moteur physique
         self.physics_engine.start()
@@ -348,15 +464,15 @@ class MainWindow(QtWidgets.QMainWindow):
         """Appelé quand la consigne Iq est modifiée.
 
         Note:
-            Dans cette version, la consigne Iq est côté firmware ESP32.
-            Pour la modifier à chaud, il faudrait un canal de communication
-            dédié (non implémenté). Ce signal est donc journalisé mais
-            n'a pas d'effet direct sur le firmware en cours d'exécution.
+            La consigne Iq est côté firmware ESP32 : elle est envoyée par
+            SET_IQ via le bouton « START (Iq) » du groupe Commande moteur
+            (REQ-FONC-006), ou à chaud par SET_CONFIG (panneau config).
 
         Args:
             value: Nouvelle consigne Iq en A
         """
-        self.log(f"[CFG] Consigne Iq: {value:.2f} A (à appliquer côté firmware)")
+        self.log(f"[CFG] Consigne Iq: {value:.2f} A "
+                 f"(envoyée au firmware via START / SET_CONFIG)")
 
     def _on_load_torque_changed(self, value: float) -> None:
         """Appelé quand le couple de charge est modifié.
@@ -366,6 +482,167 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         self.physics_engine.load_torque = value
         self.log(f"[CFG] Couple de charge: {value:.2f} N.m")
+
+    # -------------------------------------------------------------------------
+    # Slots — Commandes moteur firmware (REQ-FONC-006)
+    # -------------------------------------------------------------------------
+
+    def _send_motor_cmd(self, name: str, sent: bool) -> None:
+        """Journalise le résultat d'envoi d'une commande moteur."""
+        if sent:
+            self.log(f"[CMD] {name} envoyé au firmware")
+        else:
+            self.log(f"[CMD] ERREUR : envoi {name} impossible (liaison non active ?)")
+
+    def _on_arm(self) -> None:
+        """Bouton ARM : IDLE → ARMED (refusé si omega > arm_max_omega)."""
+        self._send_motor_cmd("ARM", self.command_client.arm())
+
+    def _on_disarm(self) -> None:
+        """Bouton DISARM : ARMED/RUNNING → IDLE."""
+        self._send_motor_cmd("DISARM", self.command_client.disarm())
+
+    def _on_motor_start(self) -> None:
+        """Bouton START : envoie SET_IQ avec la consigne du spinbox Iq."""
+        iq = self.control_panel.get_iq_reference()
+        self._send_motor_cmd(f"START (SET_IQ={iq:.2f} A)",
+                             self.command_client.set_iq(iq))
+
+    def _on_motor_stop(self) -> None:
+        """Bouton STOP : rampe à zéro en stop_ramp_ms puis IDLE."""
+        self._send_motor_cmd("STOP", self.command_client.stop())
+
+    def _on_ack(self) -> None:
+        """Bouton ACK FAULT : acquittement manuel d'un FAULT."""
+        self._send_motor_cmd("ACK", self.command_client.ack())
+
+    # -------------------------------------------------------------------------
+    # Slots — Télémétrie firmware (StatusFrame, REQ-FONC-004/007)
+    # -------------------------------------------------------------------------
+
+    def _on_status_received(self, status: StatusFrame) -> None:
+        """Callback UdpLink (thread RX UDP) : marshalle vers le thread UI."""
+        self._status_signal.emit(status)
+
+    def _on_status_ui(self, status: StatusFrame) -> None:
+        """Traite une StatusFrame dans le thread UI.
+
+        Met à jour le panel machine à états (REQ-FONC-007), les valeurs
+        firmware du panel télémétrie et l'historique (REQ-FONC-004).
+        """
+        self.state_panel.update_from_status(status)
+        self.telemetry_panel.update_firmware_values(status)
+        self.telemetry_logger.record(
+            snapshot=self.physics_engine.get_snapshot(), status=status)
+
+    # -------------------------------------------------------------------------
+    # Slots — Résultat de configuration firmware (ConfigApplyResult)
+    # -------------------------------------------------------------------------
+
+    def _on_config_result_received(self, result: ConfigApplyResult) -> None:
+        """Callback UdpLink (thread RX UDP) : marshalle vers le thread UI."""
+        self._config_result_signal.emit(result)
+
+    def _on_config_result_ui(self, result: ConfigApplyResult) -> None:
+        """Traite un ConfigApplyResult dans le thread UI.
+
+        Affiche le résultat dans le panel config et, en cas de succès,
+        journalise les changements firmware confirmés (REQ-FONC-008) avec
+        leurs valeurs AVANT/APRÈS et met à jour la config courante.
+        """
+        self.config_panel.show_config_result(result)
+
+        if int(result.status) == int(ConfigStatus.OK):
+            if self._pending_fw_changes:
+                self.config_journal.log_apply(
+                    "interface",
+                    [(path, avant, apres)
+                     for path, avant, apres, _cible in self._pending_fw_changes])
+                for path, _avant, apres, _cible in self._pending_fw_changes:
+                    set_path(self.config.raw, path, apres)
+                self.log(f"[CFG] Config firmware APPLIQUÉE (rév. {result.config_rev}) "
+                         f"— {len(self._pending_fw_changes)} changement(s) journalisé(s)")
+                self._pending_fw_changes = []
+        else:
+            details = []
+            for param_id, reason in zip(result.reject_param_ids,
+                                        result.reject_reasons):
+                spec = cp.BY_ID.get(param_id)
+                path = spec.yaml_path if spec else f"param_id {param_id}"
+                details.append(f"{path}: {config_reason_message(reason)}")
+            self.log(f"[CFG] Config firmware REJETÉE "
+                     f"({result.num_rejects} rejet(s)) : {'; '.join(details)}")
+            self._pending_fw_changes = []
+
+    # -------------------------------------------------------------------------
+    # Slots — Configuration à chaud (REQ-FONC-005 / REQ-FONC-008)
+    # -------------------------------------------------------------------------
+
+    def _on_config_applied(self, changes: list) -> None:
+        """Reçoit les changements acceptés du HotConfigPanel.
+
+        Args:
+            changes: Liste de (chemin_yaml, avant, après, cible) avec
+                     cible = "firmware" | "simulator" | "both"
+        """
+        # Changements simulateur : appliqués localement → journaliser tout de suite
+        sim = [(path, avant, apres) for path, avant, apres, cible in changes
+               if cible in ("simulator", "both")]
+        if sim:
+            self.config_journal.log_apply("interface", sim)
+            for path, _avant, apres in sim:
+                self.log(f"[CFG] {path} = {apres} (local, journalisé REQ-FONC-008)")
+
+        # Changements firmware : journalisés à la confirmation (ConfigApplyResult)
+        fw = [c for c in changes if c[3] in ("firmware", "both")]
+        if fw:
+            self._pending_fw_changes.extend(fw)
+            self.log(f"[CFG] {len(fw)} changement(s) firmware envoyé(s), "
+                     f"en attente de confirmation…")
+
+    def _apply_simulator_params(self, pairs: List[Tuple[str, float]]) -> None:
+        """Applique LOCALEMENT les paramètres chauds « simulator » (simulation.*).
+
+        Callback passé au HotConfigPanel. Le dict config.raw est déjà mis à
+        jour par le panel ; ici on répercute sur les composants vivants.
+
+        Args:
+            pairs: Liste de (chemin_yaml, valeur)
+        """
+        for path, value in pairs:
+            if path == "simulation.physics_dt":
+                self.physics_engine.physics_dt = float(value)
+                self.config.simulation.physics_dt = float(value)
+            elif path == "simulation.substeps_per_frame":
+                n = int(round(value))
+                self.physics_engine.substeps_per_frame = n
+                self.config.simulation.substeps_per_frame = n
+            elif path == "simulation.load_torque":
+                self.physics_engine.load_torque = float(value)
+                self.config.simulation.load_torque = float(value)
+                # Répercuter sur le spinbox sans réémettre load_torque_changed
+                self.control_panel.load_spinbox.blockSignals(True)
+                self.control_panel.load_spinbox.setValue(float(value))
+                self.control_panel.load_spinbox.blockSignals(False)
+            elif path == "simulation.display_fps":
+                fps = max(1, int(round(value)))
+                self.config.simulation.display_fps = fps
+                if getattr(self, "_display_timer", None) is not None:
+                    self._display_timer.start(int(1000 / fps))
+            self.log(f"[CFG] Paramètre simulateur appliqué : {path} = {value:g}")
+
+    # -------------------------------------------------------------------------
+    # Slots — Export CSV (REQ-FONC-004)
+    # -------------------------------------------------------------------------
+
+    def _on_export_csv(self) -> None:
+        """Exporte l'historique télémétrie vers telemetry_log.csv."""
+        path = os.path.join(self._project_root, "telemetry_log.csv")
+        try:
+            n = self.telemetry_logger.export_csv(path)
+            self.log(f"[CSV] {n} échantillon(s) exporté(s) vers {path}")
+        except OSError as e:
+            self.log(f"[CSV] ERREUR d'export : {e}")
 
     # -------------------------------------------------------------------------
     # Slots — Contrôle QEMU
@@ -470,18 +747,25 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Appelé à la fermeture de la fenêtre.
 
-        Arrête proprement tous les composants (physique, UDP, QEMU).
+        Arrête proprement tous les composants (physique, UDP, QEMU,
+        heartbeat, client de commandes).
 
         Args:
             event: Événement de fermeture Qt
         """
         self.log("[APP] Fermeture de l'application...")
 
+        # Arrêter le heartbeat (REQ-SAFE-004)
+        self._heartbeat_timer.stop()
+
         # Arrêter la simulation
         self.physics_engine.stop()
 
         # Arrêter la liaison UDP
         self.udp_link.stop()
+
+        # Fermer le client de commandes
+        self.command_client.close()
 
         # Arrêter QEMU
         self.qemu_manager.stop()
